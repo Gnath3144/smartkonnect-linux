@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
+import os
+import pathlib
 import socket
 import subprocess
-from typing import Callable, Dict, List, Optional
+import time
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .models import DeviceInfo, DeviceType, EdgePosition
 
@@ -207,52 +212,167 @@ def _adb_getprop(serial: str, prop: str) -> str:
         return ""
 
 
-class MdnsAdvertiser:
-    """Advertise Pop!_OS SmartKonnect for Linux hub over mDNS (_smartkonnect._tcp.local.)."""
+def ensure_tls_cert() -> Tuple[pathlib.Path, pathlib.Path, str]:
+    """Ensure a persistent self-signed TLS cert exists and return (cert_path, key_path, sha256_fp)."""
+    cfg_dir = pathlib.Path.home() / ".config" / "smartkonnect-linux"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cert_path = cfg_dir / "cert.pem"
+    key_path = cfg_dir / "key.pem"
 
-    def __init__(self, port: int = 8765, host_name: Optional[str] = None) -> None:
+    if not cert_path.is_file() or not key_path.is_file():
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(key_path), "-out", str(cert_path),
+                "-days", "3650", "-subj", f"/CN={socket.gethostname()}",
+            ],
+            capture_output=True,
+            check=False,
+        )
+
+    fp = ""
+    if cert_path.is_file():
+        res = subprocess.run(
+            ["openssl", "x509", "-in", str(cert_path), "-outform", "DER"],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            fp = hashlib.sha256(res.stdout).hexdigest()
+    return cert_path, key_path, fp
+
+
+def get_or_create_pc_device_id() -> str:
+    """Return a persistent 16-byte base64 deviceId matching Smart Connect format."""
+    cfg_dir = pathlib.Path.home() / ".config" / "smartkonnect-linux"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    id_file = cfg_dir / "device_id.txt"
+    if id_file.is_file():
+        val = id_file.read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    val = base64.b64encode(os.urandom(16)).decode("ascii")
+    id_file.write_text(val, encoding="utf-8")
+    return val
+
+
+class MdnsAdvertiser:
+    """Advertise Pop!_OS SmartKonnect hub over _smartkonnect._tcp and _readyformdns._tcp."""
+
+    def __init__(self, port: int = 8765, tls_port: int = 52020, host_name: Optional[str] = None) -> None:
         self.port = port
+        self.tls_port = tls_port
         self.host_name = host_name or socket.gethostname()
         self._zeroconf = None
-        self._info = None
+        self._infos = []
+        self._procs: List[subprocess.Popen] = []
 
     def start(self) -> None:
+        ip = self._local_ip()
+        _, _, fp = ensure_tls_cert()
+        pc_id = get_or_create_pc_device_id()
+        ts_ms = str(int(time.time() * 1000))
+
+        # Prefer avahi-publish-service when avahi-daemon is running (avoids port 5353 conflicts)
+        try:
+            p1 = subprocess.Popen(
+                [
+                    "avahi-publish-service",
+                    f"{self.host_name}_{int(time.time())}",
+                    "_readyformdns._tcp",
+                    str(self.tls_port),
+                    f"deviceId={pc_id}",
+                    f"deviceName={self.host_name}",
+                    "os=6",
+                    "type=4",
+                    "cap=10426",
+                    f"fp={fp}",
+                    f"ipv4={ip}",
+                    f"timestamp={ts_ms}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            p2 = subprocess.Popen(
+                [
+                    "avahi-publish-service",
+                    self.host_name,
+                    "_smartkonnect._tcp",
+                    str(self.port),
+                    "platform=popos-linux",
+                    "version=1.0.0",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._procs.extend([p1, p2])
+            log.info("mDNS services published via avahi-publish-service for %s (%s:%s)", self.host_name, ip, self.tls_port)
+            return
+        except FileNotFoundError:
+            pass
+
         try:
             from zeroconf import ServiceInfo, Zeroconf
         except ImportError:
             log.warning("python3-zeroconf not installed; mDNS advertisement disabled.")
             return
 
-        ip = self._local_ip()
         self._zeroconf = Zeroconf()
-        self._info = ServiceInfo(
-            "_smartkonnect._tcp.local.",
-            f"{self.host_name}._smartkonnect._tcp.local.",
-            addresses=[socket.inet_aton(ip)],
-            port=self.port,
-            properties={
-                "platform": "popos-linux",
-                "version": "1.0.0",
-                "crosscontrol": "1",
-                "webcam": "1",
-                "clipboard": "1",
-                "vault": "1",
-            },
-        )
-        try:
-            self._zeroconf.register_service(self._info)
-            log.info("mDNS service advertised at %s:%s", ip, self.port)
-        except Exception as exc:
-            log.warning("mDNS registration failed: %s", exc)
+        self._infos = [
+            ServiceInfo(
+                "_smartkonnect._tcp.local.",
+                f"{self.host_name}._smartkonnect._tcp.local.",
+                addresses=[socket.inet_aton(ip)],
+                port=self.port,
+                properties={
+                    "platform": "popos-linux",
+                    "version": "1.0.0",
+                    "crosscontrol": "1",
+                    "webcam": "1",
+                    "clipboard": "1",
+                    "vault": "1",
+                },
+            ),
+            ServiceInfo(
+                "_readyformdns._tcp.local.",
+                f"{self.host_name}_{int(time.time())}._readyformdns._tcp.local.",
+                addresses=[socket.inet_aton(ip)],
+                port=self.tls_port,
+                properties={
+                    "deviceId": pc_id,
+                    "deviceName": self.host_name,
+                    "os": "6",
+                    "type": "4",
+                    "cap": "10426",
+                    "fp": fp,
+                    "ipv4": ip,
+                    "timestamp": ts_ms,
+                },
+            ),
+        ]
+        for info in self._infos:
+            try:
+                self._zeroconf.register_service(info)
+                log.info("mDNS service advertised: %s at %s:%s", info.name, ip, info.port)
+            except Exception as exc:
+                log.warning("mDNS registration failed for %s: %s", info.name, exc)
 
     def stop(self) -> None:
-        if self._zeroconf and self._info:
+        for proc in self._procs:
             try:
-                self._zeroconf.unregister_service(self._info)
+                proc.terminate()
             except Exception:
                 pass
+        self._procs.clear()
+        if self._zeroconf and self._infos:
+            for info in self._infos:
+                try:
+                    self._zeroconf.unregister_service(info)
+                except Exception:
+                    pass
             self._zeroconf.close()
             self._zeroconf = None
+            self._infos = []
 
     @staticmethod
     def _local_ip() -> str:

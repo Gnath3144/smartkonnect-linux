@@ -9,7 +9,7 @@ from typing import Dict, Set
 
 from .clipboard import ClipboardSyncService
 from .crosscontrol import CrossControlRouter
-from .discovery import MdnsAdvertiser, discover_all_devices
+from .discovery import MdnsAdvertiser, discover_all_devices, ensure_tls_cert
 from .drivers import check_all_drivers
 from .fileshare import FileShareVault
 from .models import DeviceInfo, EdgePosition, TopologyConfig
@@ -160,6 +160,37 @@ class SmartKonnectDaemon:
         await site.start()
         log.info("smartkonnectd listening on http://%s:%d", self.host, self.port)
 
+    async def start_readyfor_tls_server(self, tls_port: int = 52020) -> None:
+        import ssl
+
+        cert_path, key_path, fp = ensure_tls_cert()
+        if not cert_path.is_file() or not key_path.is_file():
+            log.warning("TLS cert not available; ReadyFor TLS listener disabled.")
+            return
+
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+
+        async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            peer = writer.get_extra_info("peername")
+            log.info("ReadyFor TLS connection from %s", peer)
+            try:
+                while True:
+                    chunk = await reader.read(4096)
+                    if not chunk:
+                        break
+                    log.info("ReadyFor TLS recv (%d bytes) from %s: %r", len(chunk), peer, chunk[:128])
+            except Exception as exc:
+                log.info("ReadyFor TLS closed (%s): %s", peer, exc)
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle_client, self.host, tls_port, ssl=ssl_ctx)
+        log.info("ReadyFor TLS server listening on %s:%d (fp=%s)", self.host, tls_port, fp[:16])
+        async with server:
+            await server.serve_forever()
+
     async def run_forever(self) -> None:
         self.mdns.start()
         await self.start_http_ws_server()
@@ -167,6 +198,7 @@ class SmartKonnectDaemon:
             await asyncio.gather(
                 self.poll_adb_loop(),
                 self.clipboard.run(),
+                self.start_readyfor_tls_server(),
             )
         finally:
             self.clipboard.stop()

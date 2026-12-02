@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from aiohttp import WSMsgType, web
 
-from .discovery import discover_all_devices
+from .discovery import discover_all_devices, ensure_tls_cert, get_or_create_pc_device_id
 from .drivers import check_all_drivers
 from .fileshare import FileShareVault
 from .notifications import show_notification
@@ -230,21 +230,27 @@ def _build_qr_payload() -> dict[str, Any]:
     lan_ip = _get_lan_ip()
     hostname = socket.gethostname()
     pin = f"{random.randint(100000, 999999)}"
+    _, _, fp = ensure_tls_cert()
+    pc_id = get_or_create_pc_device_id()
     return {
         "hostInfo": {
             "version": "3.0.0",
-            "deviceId": "popos-host",
+            "deviceId": pc_id,
             "deviceName": hostname,
             "ip": lan_ip,
             "ips": [lan_ip],
-            "port": DAEMON_PORT,
+            "port": 52020,
             "pin": pin,
-            "os": "linux",
+            "fp": fp,
+            "type": 4,
+            "os": 6,
+            "cap": 10426,
         },
         "data": {
-            "wsPort": DAEMON_PORT,
+            "wsPort": 52020,
             "wsIp": lan_ip,
             "pin": pin,
+            "fp": fp,
         },
     }
 
