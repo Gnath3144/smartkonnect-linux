@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import threading
+import urllib.parse
 import urllib.request
 from typing import Any, Optional
 
@@ -23,6 +24,15 @@ from .drivers import check_all_drivers
 
 DEFAULT_PORT = 48001
 DAEMON_PORT = 8765
+LENOVO_CLIENT_ID = "4d7271f56c7d5c0521e855395b20911265aaf256957dd3da11b288fc939ebd80"
+LENOVO_REDIRECT_URI = "smartconnect:authcode"
+LENOVO_AUTH_URL = (
+    "https://passport.lenovo.com/v1.0/utility/lenovoid/oauth2/authorize"
+    f"?client_id={LENOVO_CLIENT_ID}&response_type=code"
+    f"&redirect_uri={urllib.parse.quote(LENOVO_REDIRECT_URI, safe='')}&state=smartkonnect"
+)
+LENOVO_TOKEN_URL = "https://passport.lenovo.com/v1.0/utility/lenovoid/oauth2/token"
+LENOVO_ACCOUNT_URL = "https://passport.lenovo.com/interserver/authen/1.2/getaccountinfo"
 
 logging.basicConfig(
     filename="/tmp/smartkonnect-ws.log",
@@ -318,32 +328,79 @@ def main() -> None:
     win_holder: list[Gtk.ApplicationWindow] = []
 
     def handle_login_request() -> None:
-        def _show_dialog() -> bool:
+        def _exchange_code_and_login(code: str) -> None:
+            username = getpass.getuser()
+            try:
+                body = urllib.parse.urlencode(
+                    {
+                        "grant_type": "authorization_code",
+                        "client_id": LENOVO_CLIENT_ID,
+                        "code": code,
+                        "redirect_uri": LENOVO_REDIRECT_URI,
+                    }
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    LENOVO_TOKEN_URL,
+                    data=body,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    token_data = json.loads(resp.read().decode("utf-8"))
+                access_token = token_data.get("access_token") or token_data.get("lpsust") or ""
+                if access_token:
+                    info_req = urllib.request.Request(
+                        f"{LENOVO_ACCOUNT_URL}?lpsust={urllib.parse.quote(access_token)}&realm=lenovo.com"
+                    )
+                    with urllib.request.urlopen(info_req, timeout=8.0) as info_resp:
+                        raw = info_resp.read().decode("utf-8", errors="ignore")
+                        if "<Username>" in raw:
+                            username = raw.split("<Username>", 1)[1].split("</Username>", 1)[0] or username
+                        elif token_data.get("username"):
+                            username = token_data["username"]
+            except Exception as exc:
+                log.warning("Lenovo ID token exchange fallback (%s)", exc)
+
+            if server_holder:
+                server_holder[0].push_account_login(username)
+
+        def _show_auth_window() -> bool:
             parent = win_holder[0] if win_holder else None
-            dialog = Adw.MessageDialog(
+            auth_win = Gtk.Window(
                 transient_for=parent,
-                heading="Sign in to Smart Connect",
-                body="Enter your account name (or sign in with Lenovo ID in browser) to sync devices.",
+                modal=True,
+                title="Sign in with Lenovo ID",
+                default_width=520,
+                default_height=680,
             )
-            entry = Gtk.Entry(text=getpass.getuser())
-            dialog.set_extra_child(entry)
-            dialog.add_response("cancel", "Cancel")
-            dialog.add_response("browser", "Open Lenovo ID")
-            dialog.add_response("signin", "Sign In")
-            dialog.set_response_appearance("signin", Adw.ResponseAppearance.SUGGESTED)
+            auth_view = WebKit.WebView()
+            settings = auth_view.get_settings()
+            settings.set_enable_javascript(True)
+            settings.set_javascript_can_open_windows_automatically(True)
 
-            def _on_response(_d: Adw.MessageDialog, resp: str) -> None:
-                if resp == "signin" and server_holder:
-                    username = entry.get_text().strip() or getpass.getuser()
-                    server_holder[0].push_account_login(username)
-                elif resp == "browser":
-                    subprocess.Popen(["xdg-open", "https://passport.lenovo.com/"])
+            def _on_decide_policy(_webview: WebKit.WebView, decision: WebKit.PolicyDecision, decision_type: WebKit.PolicyDecisionType) -> bool:
+                if decision_type == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+                    nav_action = decision.get_navigation_action()
+                    uri = nav_action.get_request().get_uri()
+                    if uri.startswith("smartconnect:"):
+                        decision.ignore()
+                        parsed = urllib.parse.urlparse(uri)
+                        params = urllib.parse.parse_qs(parsed.query)
+                        code = (params.get("code") or [""])[0]
+                        auth_win.close()
+                        if code:
+                            threading.Thread(target=_exchange_code_and_login, args=(code,), daemon=True).start()
+                        elif server_holder:
+                            server_holder[0].push_account_login(getpass.getuser())
+                        return True
+                return False
 
-            dialog.connect("response", _on_response)
-            dialog.present()
+            auth_view.connect("decide-policy", _on_decide_policy)
+            auth_view.load_uri(LENOVO_AUTH_URL)
+            auth_win.set_child(auth_view)
+            auth_win.present()
             return False
 
-        GLib.idle_add(_show_dialog)
+        GLib.idle_add(_show_auth_window)
 
     server = _LocalFrontendServer(html_dir, port=DEFAULT_PORT, on_login=handle_login_request)
     server_holder.append(server)
