@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import getpass
+import hashlib
 import json
 import logging
-import os
 import pathlib
 import random
+import secrets
 import socket
 import subprocess
 import sys
@@ -19,20 +21,27 @@ from typing import Any, Optional
 
 from aiohttp import WSMsgType, web
 
-from .discovery import discover_adb_devices
+from .discovery import discover_all_devices
 from .drivers import check_all_drivers
+from .fileshare import FileShareVault
+from .notifications import show_notification
 
 DEFAULT_PORT = 48001
 DAEMON_PORT = 8765
+CONFIG_DIR = pathlib.Path.home() / ".config" / "smartkonnect-linux"
+ACCOUNT_FILE = CONFIG_DIR / "account.json"
+PAIRED_FILE = CONFIG_DIR / "paired_devices.json"
+
 LENOVO_CLIENT_ID = "4d7271f56c7d5c0521e855395b20911265aaf256957dd3da11b288fc939ebd80"
 LENOVO_REDIRECT_URI = "smartconnect:authcode"
-LENOVO_AUTH_URL = (
-    "https://passport.lenovo.com/v1.0/utility/lenovoid/oauth2/authorize"
-    f"?client_id={LENOVO_CLIENT_ID}&response_type=code"
-    f"&redirect_uri={urllib.parse.quote(LENOVO_REDIRECT_URI, safe='')}&state=smartkonnect"
-)
 LENOVO_TOKEN_URL = "https://passport.lenovo.com/v1.0/utility/lenovoid/oauth2/token"
 LENOVO_ACCOUNT_URL = "https://passport.lenovo.com/interserver/authen/1.2/getaccountinfo"
+
+DEFAULT_CAPS = {
+    "1": 3, "13": 2, "15": 3, "2": 3, "20": 3,
+    "202": 2, "205": 3, "206": 3, "22": 2, "26": 1,
+    "3": 1, "5": 1, "9": 1,
+}
 
 logging.basicConfig(
     filename="/tmp/smartkonnect-ws.log",
@@ -77,38 +86,116 @@ def _get_lan_ip() -> str:
         return "127.0.0.1"
 
 
-def _fetch_daemon_devices() -> list[dict[str, Any]]:
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{DAEMON_PORT}/status", timeout=1.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            devices = data.get("devices", [])
-            if devices:
-                return devices
-    except Exception:
-        pass
-    return [d.to_dict() for d in discover_adb_devices()]
+def _load_saved_account() -> Optional[dict[str, str]]:
+    if ACCOUNT_FILE.is_file():
+        try:
+            return json.loads(ACCOUNT_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return None
+
+
+def _save_account(username: str) -> dict[str, str]:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    acc = {
+        "Username": username,
+        "UserId": f"linux-{username}",
+        "Email": f"{username}@lenovo.local",
+        "Avatar": "",
+    }
+    ACCOUNT_FILE.write_text(json.dumps(acc, indent=2), encoding="utf-8")
+    return acc
+
+
+def _load_paired_devices_cache() -> dict[str, dict[str, Any]]:
+    if PAIRED_FILE.is_file():
+        try:
+            return json.loads(PAIRED_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    # Seed non-secret device metadata from dual-boot Windows config if present
+    win_cfg = pathlib.Path("/mnt/win/Users/gnath/AppData/Roaming/ReadyFor/configs/config.json")
+    if win_cfg.is_file():
+        try:
+            raw = json.loads(win_cfg.read_text(encoding="utf-8"))
+            paired = raw.get("paired_devices", {}).get("data", {})
+            seeded: dict[str, dict[str, Any]] = {}
+            for dev_id, info in paired.items():
+                if info.get("unpaired"):
+                    continue
+                seeded[dev_id] = {
+                    "deviceId": dev_id,
+                    "realDeviceId": dev_id,
+                    "deviceName": info.get("deviceName", info.get("model", "Device")),
+                    "realName": info.get("realName", info.get("deviceName", "Device")),
+                    "model": info.get("model", ""),
+                    "sku": info.get("sku", ""),
+                    "type": info.get("type", 1),
+                    "os": info.get("os", 1),
+                    "scType": info.get("scType", 3),
+                    "sn": info.get("sn", ""),
+                    "cap": info.get("cap", 7351),
+                    "caps": info.get("caps", DEFAULT_CAPS),
+                    "isPaired": True,
+                }
+            if seeded:
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                PAIRED_FILE.write_text(json.dumps(seeded, indent=2), encoding="utf-8")
+                return seeded
+        except Exception:
+            pass
+    return {}
 
 
 def _build_device_views() -> tuple[dict[str, Any], int, int]:
-    devices = _fetch_daemon_devices()
+    usb_devices = discover_all_devices()
+    usb_by_serial = {(d.adb_serial or d.device_id): d for d in usb_devices}
+    paired_cache = _load_paired_devices_cache()
+
     views: dict[str, Any] = {}
-    for d in devices:
-        dev_id = d.get("device_id", "unknown")
-        dev_type = d.get("device_type", "phone_motorola")
-        is_tablet = "tablet" in dev_type
+    matched_serials: set[str] = set()
+
+    for dev_id, cached in paired_cache.items():
+        sn = cached.get("sn", "")
+        is_online = sn in usb_by_serial
+        if sn:
+            matched_serials.add(sn)
         views[dev_id] = {
-            "deviceId": dev_id,
-            "realDeviceId": dev_id,
-            "deviceName": d.get("name", "Android Device"),
-            "deviceType": 2 if is_tablet else 1,
-            "isPaired": True,
-            "onlineState": 1 if d.get("connected", True) else 0,
-            "connectChannel": "USB" if d.get("adb_serial") else "Wi-Fi",
+            **cached,
+            "onlineState": 1 if is_online else 0,
+            "connectChannel": "USB" if is_online else "Wi-Fi",
             "battery": 100,
-            "charging": False,
+            "charging": is_online,
+            "sku2": "",
+        }
+
+    for d in usb_devices:
+        serial = d.adb_serial or d.device_id
+        if serial in matched_serials:
+            continue
+        is_tablet = "tablet" in d.device_type.value
+        views[d.device_id] = {
+            "deviceId": d.device_id,
+            "realDeviceId": d.device_id,
+            "deviceName": d.name,
+            "realName": d.name,
+            "model": d.name,
+            "type": 2 if is_tablet else 1,
+            "os": 1,
+            "scType": 3,
+            "sn": serial,
+            "cap": 7351,
+            "caps": DEFAULT_CAPS,
+            "isPaired": True,
+            "onlineState": 1,
+            "connectChannel": "USB",
+            "battery": 100,
+            "charging": True,
             "sku": "",
             "sku2": "",
         }
+
     count = len(views)
     return views, count, count
 
@@ -136,6 +223,23 @@ def _build_qr_payload() -> dict[str, Any]:
     }
 
 
+def _dispatch_feature(service_id: Optional[int], cmd: Optional[int], data: dict[str, Any]) -> None:
+    """Execute native Linux subsystem actions when user clicks dashboard features."""
+    log.info("DISPATCH FEATURE: service_id=%s cmd=%s data=%s", service_id, cmd, data)
+    if service_id in (106, 205):  # Virtual Webcam
+        subprocess.Popen(["scrcpy", "--video-source=camera", "--v4l2-sink=/dev/video10", "--no-playback"])
+        show_notification("Smart Connect Webcam", "Starting virtual webcam on /dev/video10")
+    elif service_id in (26, 16):  # Cross Control
+        show_notification("Smart Connect Cross Control", "Cross Control cursor bridge active")
+    elif service_id in (10, 202, 6, 7, 15):  # Screen Share / Mirror / App Stream
+        subprocess.Popen(["scrcpy"])
+    elif service_id in (168, 201, 105):  # Files / Vault
+        vault = FileShareVault()
+        subprocess.Popen(["xdg-open", str(vault.vault_dir)])
+    elif service_id == 25:  # Device Status / PC Lock
+        subprocess.Popen(["loginctl", "lock-session"])
+
+
 class _LocalFrontendServer:
     """Serves the Smart Connect Vue SPA and handles the /readyfor/freerdp WebSocket."""
 
@@ -159,22 +263,19 @@ class _LocalFrontendServer:
             asyncio.run_coroutine_threadsafe(self._runner.cleanup(), self._loop)
 
     def push_account_login(self, username: str) -> None:
+        acc = _save_account(username)
         if self._loop and self._active_ws and not self._active_ws.closed:
-            asyncio.run_coroutine_threadsafe(
-                self._send_vue(
-                    self._active_ws,
-                    61,  # CMD_VUE_ACCOUNT
-                    {
-                        "params": {
-                            "Username": username,
-                            "UserId": f"linux-{username}",
-                            "Email": f"{username}@local",
-                            "Avatar": "",
-                        }
-                    },
-                ),
-                self._loop,
-            )
+            asyncio.run_coroutine_threadsafe(self._push_account_and_devices(self._active_ws, acc), self._loop)
+
+    async def _push_account_and_devices(self, ws: web.WebSocketResponse, acc: dict[str, str]) -> None:
+        await self._send_vue(ws, 61, {"params": acc})  # CMD_VUE_ACCOUNT
+        views, length, pair_length = _build_device_views()
+        await self._send_vue(ws, 64, {"params": views})  # CMD_VUE_ACCOUNT_DEVICES
+        await self._send_vue(
+            ws,
+            1,  # CMD_VUE_DEVICE_VIEW_UPDATE
+            {"deviceViews": views, "length": length, "pairLength": pair_length},
+        )
 
     def _run(self) -> None:
         self._loop = asyncio.new_event_loop()
@@ -242,7 +343,12 @@ class _LocalFrontendServer:
                 "isAdmin": False,
             },
         )
+        saved_acc = _load_saved_account()
+        if saved_acc:
+            await self._send_vue(ws, 61, {"params": saved_acc})
         views, length, pair_length = _build_device_views()
+        if saved_acc:
+            await self._send_vue(ws, 64, {"params": views})
         await self._send_vue(
             ws,
             1,  # CMD_VUE_DEVICE_VIEW_UPDATE
@@ -276,7 +382,7 @@ class _LocalFrontendServer:
             data = payload.get("data", {}) if isinstance(payload.get("data"), dict) else {}
             cmd = data.get("cmd", payload.get("cmd"))
 
-            if service_id == 101 and cmd == 1:  # SERVICE_ID_WEB_QRCODE -> CMD_WEB_QRCODE_REFRESH
+            if service_id == 101 and cmd == 1:  # CMD_WEB_QRCODE_REFRESH
                 await self._send_vue(ws, 55, _build_qr_payload())
             elif service_id == 28 and cmd == "login":  # SERVICE_ID_ACCOUNT -> login
                 if self.on_login:
@@ -289,11 +395,13 @@ class _LocalFrontendServer:
                     {"deviceViews": views, "length": length, "pairLength": pair_length},
                 )
                 await self._send_vue(ws, 55, _build_qr_payload())
+            elif cmd == 51:  # CMD_WEBVIEW_CONNECT
+                _dispatch_feature(data.get("serviceId"), cmd, data)
             elif cmd == 59 and data.get("url"):  # CMD_WEBVIEW_OPEN_URL
                 subprocess.Popen(["xdg-open", str(data["url"])])
-            elif cmd in (51, 69, 77):  # Connect / AppStream / Sync Screen
+            elif cmd in (69, 77):  # AppStream / Sync Screen
                 subprocess.Popen(["scrcpy"])
-            elif cmd == 63:  # CMD_WEBVIEW_HEARTBEAT
+            elif cmd == 63:  # Heartbeat
                 pass
 
         return ws
@@ -328,6 +436,15 @@ def main() -> None:
     win_holder: list[Gtk.ApplicationWindow] = []
 
     def handle_login_request() -> None:
+        verifier = secrets.token_urlsafe(48)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+        auth_url = (
+            "https://passport.lenovo.com/v1.0/utility/lenovoid/oauth2/authorize"
+            f"?client_id={LENOVO_CLIENT_ID}&response_type=code"
+            f"&redirect_uri={urllib.parse.quote(LENOVO_REDIRECT_URI, safe='')}"
+            f"&code_challenge={challenge}&code_challenge_method=S256&state=smartkonnect"
+        )
+
         def _exchange_code_and_login(code: str) -> None:
             username = getpass.getuser()
             try:
@@ -337,6 +454,7 @@ def main() -> None:
                         "client_id": LENOVO_CLIENT_ID,
                         "code": code,
                         "redirect_uri": LENOVO_REDIRECT_URI,
+                        "code_verifier": verifier,
                     }
                 ).encode("utf-8")
                 req = urllib.request.Request(
@@ -395,7 +513,7 @@ def main() -> None:
                 return False
 
             auth_view.connect("decide-policy", _on_decide_policy)
-            auth_view.load_uri(LENOVO_AUTH_URL)
+            auth_view.load_uri(auth_url)
             auth_win.set_child(auth_view)
             auth_win.present()
             return False

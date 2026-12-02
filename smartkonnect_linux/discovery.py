@@ -67,6 +67,69 @@ def discover_adb_devices() -> List[DeviceInfo]:
     return devices
 
 
+def discover_usb_devices() -> List[DeviceInfo]:
+    """Discover USB-connected Lenovo (17ef) and Motorola (22b8) devices via sysfs without ADB."""
+    import pathlib
+
+    usb_root = pathlib.Path("/sys/bus/usb/devices")
+    if not usb_root.exists():
+        return []
+
+    devices: List[DeviceInfo] = []
+    seen_serials: set[str] = set()
+    for dev_dir in usb_root.iterdir():
+        vendor_file = dev_dir / "idVendor"
+        if not vendor_file.is_file():
+            continue
+        try:
+            vendor = vendor_file.read_text(errors="ignore").strip().lower()
+        except OSError:
+            continue
+        if vendor not in ("17ef", "22b8"):
+            continue
+
+        try:
+            product = (dev_dir / "product").read_text(errors="ignore").strip()
+        except OSError:
+            product = "Lenovo Device" if vendor == "17ef" else "Motorola Device"
+        try:
+            serial = (dev_dir / "serial").read_text(errors="ignore").strip()
+        except OSError:
+            serial = dev_dir.name
+
+        if not serial or serial in seen_serials:
+            continue
+        seen_serials.add(serial)
+
+        manufacturer = "Lenovo" if vendor == "17ef" else "Motorola"
+        dtype = classify_device(product, manufacturer)
+        default_edge = EdgePosition.RIGHT if dtype == DeviceType.TABLET_LENOVO else EdgePosition.LEFT
+        devices.append(
+            DeviceInfo(
+                device_id=f"usb-{serial}",
+                name=product or manufacturer,
+                device_type=dtype,
+                adb_serial=serial,
+                edge=default_edge,
+                connected=True,
+            )
+        )
+    return devices
+
+
+def discover_all_devices() -> List[DeviceInfo]:
+    """Merge ADB-discovered and non-ADB USB-discovered devices, deduplicating by serial."""
+    merged: List[DeviceInfo] = []
+    seen_serials: set[str] = set()
+    for dev in discover_adb_devices() + discover_usb_devices():
+        key = dev.adb_serial or dev.device_id
+        if key in seen_serials:
+            continue
+        seen_serials.add(key)
+        merged.append(dev)
+    return merged
+
+
 def _adb_getprop(serial: str, prop: str) -> str:
     try:
         proc = subprocess.run(

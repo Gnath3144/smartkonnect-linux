@@ -9,7 +9,7 @@ from typing import Dict, Set
 
 from .clipboard import ClipboardSyncService
 from .crosscontrol import CrossControlRouter
-from .discovery import MdnsAdvertiser, discover_adb_devices
+from .discovery import MdnsAdvertiser, discover_all_devices
 from .drivers import check_all_drivers
 from .fileshare import FileShareVault
 from .models import DeviceInfo, EdgePosition, TopologyConfig
@@ -67,12 +67,12 @@ class SmartKonnectDaemon:
 
     async def poll_adb_loop(self) -> None:
         while True:
-            found = await asyncio.to_thread(discover_adb_devices)
+            found = await asyncio.to_thread(discover_all_devices)
             for dev in found:
                 if dev.device_id not in self.devices:
                     self.register_device(dev)
-                    log.info("Discovered ADB device: %s (%s)", dev.name, dev.device_type.value)
-                    show_notification("Device Connected", f"{dev.name} connected via USB/ADB")
+                    log.info("Discovered USB/ADB device: %s (%s)", dev.name, dev.device_type.value)
+                    show_notification("Device Connected", f"{dev.name} connected via USB")
             await asyncio.sleep(5)
 
     async def start_http_ws_server(self) -> None:
