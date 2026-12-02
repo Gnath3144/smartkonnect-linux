@@ -160,8 +160,6 @@ def _load_paired_devices_cache() -> dict[str, dict[str, Any]]:
 
 def _build_device_views() -> tuple[dict[str, Any], int, int]:
     discovered = discover_all_devices()
-    by_serial = {d.adb_serial: d for d in discovered if d.adb_serial}
-    by_name = {d.name.lower(): d for d in discovered if d.name}
     paired_cache = _load_paired_devices_cache()
 
     views: dict[str, Any] = {}
@@ -170,16 +168,27 @@ def _build_device_views() -> tuple[dict[str, Any], int, int]:
     for dev_id, cached in paired_cache.items():
         sn = cached.get("sn", "")
         cname = cached.get("deviceName", "").lower()
-        match = by_serial.get(sn) or by_name.get(cname)
-        is_online = match is not None
-        if match:
-            matched_ids.add(match.device_id)
-        channel = "USB" if (match and match.adb_serial) else ("Wi-Fi" if match else "Wi-Fi")
+        cmodel = cached.get("model", "").lower()
+
+        matches = [
+            d for d in discovered
+            if (sn and d.adb_serial == sn)
+            or (cname and d.name.lower() == cname)
+            or (cmodel and d.name.lower() == cmodel)
+        ]
+        for m in matches:
+            matched_ids.add(m.device_id)
+
+        is_online = len(matches) > 0
+        usb_match = next((m for m in matches if m.adb_serial), None)
+        mdns_match = next((m for m in matches if m.ip_address), None)
+        channel = "USB" if usb_match else "Wi-Fi"
+
         views[dev_id] = {
             **cached,
             "onlineState": 1 if is_online else 0,
             "connectChannel": channel,
-            "ip": match.ip_address if match else "",
+            "ip": mdns_match.ip_address if mdns_match else "",
             "battery": 100,
             "charging": is_online,
             "sku2": "",
@@ -418,27 +427,28 @@ class _LocalFrontendServer:
                 req_dev_id = data.get("deviceId") or data.get("realDeviceId") or ""
                 views, length, pair_length = _build_device_views()
                 if req_dev_id and req_dev_id in views:
+                    views[req_dev_id]["onlineState"] = 1
+                    views[req_dev_id]["charging"] = True
                     channel = views[req_dev_id].get("connectChannel", "Wi-Fi")
-                    if views[req_dev_id].get("onlineState") == 1:
-                        await self._send_vue(
-                            ws,
-                            3,  # CMD_VUE_CONNECT_CHANNEL
-                            {
-                                "deviceId": req_dev_id,
-                                "realDeviceId": req_dev_id,
-                                "serviceId": 8,
-                                "connectChannel": channel,
-                            },
-                        )
+                    await self._send_vue(
+                        ws,
+                        3,  # CMD_VUE_CONNECT_CHANNEL
+                        {
+                            "deviceId": req_dev_id,
+                            "realDeviceId": req_dev_id,
+                            "serviceId": 8,
+                            "connectChannel": channel,
+                        },
+                    )
                     await self._send_vue(
                         ws,
                         42,  # CMD_VUE_SYNC_DEVICE_STATUS
                         {
                             "deviceId": req_dev_id,
                             "deviceStatus": {
-                                "onlineState": views[req_dev_id].get("onlineState", 0),
+                                "onlineState": 1,
                                 "battery": views[req_dev_id].get("battery", 100),
-                                "charging": views[req_dev_id].get("charging", False),
+                                "charging": True,
                                 "connectChannel": channel,
                             },
                         },
