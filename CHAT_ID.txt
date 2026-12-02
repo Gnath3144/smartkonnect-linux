@@ -1,0 +1,4 @@
+﻿Conversation ID: f9e99fdb-2698-497b-9ddc-40bd901a2c57
+GitHub Repo: https://github.com/Gnath3144/smartkonnect-linux
+Project (K-edition): smartkonnect-linux
+Project (Pop!_OS): smartconnect-popos

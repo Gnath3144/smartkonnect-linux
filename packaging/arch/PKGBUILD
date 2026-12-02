@@ -1,0 +1,57 @@
+# Maintainer: SmartKonnect Linux Project <https://github.com/Gnath3144/smartkonnect-linux>
+pkgname=smartkonnect-linux
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Lenovo Smart Connect for Linux and Motorola devices"
+arch=('any')
+url="https://github.com/Gnath3144/smartkonnect-linux"
+license=('MIT')
+depends=(
+  'python>=3.10'
+  'python-gobject'
+  'gtk4'
+  'libadwaita'
+  'webkitgtk-6.0'
+  'python-evdev'
+  'python-zeroconf'
+  'python-aiohttp'
+  'python-websockets'
+  'v4l2loopback-dkms'
+  'android-tools'
+  'scrcpy'
+  'ffmpeg'
+  'pipewire'
+  'wireplumber'
+  'fuse3'
+  'sshfs'
+  'bluez'
+  'avahi'
+  'wl-clipboard'
+  'xclip'
+  'libnotify'
+)
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+
+package() {
+  cd "${startdir}/../.."
+  local site_pkg
+  site_pkg=$(python3 -c "import site; print(site.getsitepackages()[0])")
+  install -dm755 "${pkgdir}${site_pkg}"
+  cp -r smartkonnect_linux "${pkgdir}${site_pkg}/"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  for entry in smartkonnect-daemon:daemon smartkonnect-ui:ui smartkonnect-cli:cli; do
+    bin_name="${entry%%:*}"
+    mod_name="${entry##*:}"
+    cat <<EOF > "${pkgdir}/usr/bin/${bin_name}"
+#!/usr/bin/python3
+from smartkonnect_linux.${mod_name} import main
+if __name__ == "__main__":
+    main()
+EOF
+    chmod 0755 "${pkgdir}/usr/bin/${bin_name}"
+  done
+
+  install -Dm644 packaging/smartkonnect-linux.desktop "${pkgdir}/usr/share/applications/smartkonnect-linux.desktop"
+  install -Dm644 packaging/smartkonnect-daemon.service "${pkgdir}/usr/lib/systemd/user/smartkonnect-daemon.service"
+}

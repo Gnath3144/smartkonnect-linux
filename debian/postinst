@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -e
+if [ -x /usr/share/smartkonnect-linux/install-linux-drivers.sh ]; then
+  /usr/share/smartkonnect-linux/install-linux-drivers.sh || true
+fi
+systemctl --global enable smartkonnect-daemon.service || true
