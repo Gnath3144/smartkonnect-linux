@@ -240,6 +240,7 @@ def _build_qr_payload() -> dict[str, Any]:
             "ip": lan_ip,
             "ips": [lan_ip],
             "port": 52020,
+            "wsPort": 52020,
             "pin": pin,
             "fp": fp,
             "type": 4,
@@ -248,6 +249,7 @@ def _build_qr_payload() -> dict[str, Any]:
         },
         "data": {
             "wsPort": 52020,
+            "ip": lan_ip,
             "wsIp": lan_ip,
             "pin": pin,
             "fp": fp,

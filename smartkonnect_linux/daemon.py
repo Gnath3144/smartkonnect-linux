@@ -162,43 +162,52 @@ class SmartKonnectDaemon:
 
     async def start_readyfor_tls_server(self, tls_port: int = 52020) -> None:
         import ssl
+        from aiohttp import WSMsgType, web
 
         cert_path, key_path, fp = ensure_tls_cert()
         if not cert_path.is_file() or not key_path.is_file():
-            log.warning("TLS cert not available; ReadyFor TLS listener disabled.")
+            log.warning("TLS cert not available; ReadyFor WSS listener disabled.")
             return
 
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ssl_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
         ssl_ctx.verify_mode = ssl.CERT_NONE
 
-        async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            peer = writer.get_extra_info("peername")
-            log.info("ReadyFor TLS connection from %s", peer)
-            try:
-                while True:
-                    chunk = await reader.read(4096)
-                    if not chunk:
-                        break
-                    log.info("ReadyFor TLS recv (%d bytes) from %s: %r", len(chunk), peer, chunk[:128])
-            except Exception as exc:
-                log.info("ReadyFor TLS closed (%s): %s", peer, exc)
-            finally:
-                writer.close()
+        async def handle_readyfor_ws(request: web.Request) -> web.StreamResponse:
+            if request.headers.get("Upgrade", "").lower() != "websocket":
+                return web.json_response({"status": "ok", "service": "smartkonnect-linux"})
 
-        server = await asyncio.start_server(handle_client, self.host, tls_port, ssl=ssl_ctx)
-        log.info("ReadyFor TLS server listening on %s:%d (fp=%s)", self.host, tls_port, fp[:16])
-        async with server:
-            await server.serve_forever()
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            peer = request.remote
+            log.info("ReadyFor WSS client connected from %s (path=%s)", peer, request.path)
+
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    log.info("ReadyFor WSS TEXT from %s: %s", peer, msg.data[:500])
+                elif msg.type == WSMsgType.BINARY:
+                    log.info("ReadyFor WSS BIN (%d bytes) from %s: %r", len(msg.data), peer, msg.data[:128])
+            log.info("ReadyFor WSS client disconnected: %s", peer)
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/", handle_readyfor_ws)
+        app.router.add_get("/{tail:.*}", handle_readyfor_ws)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, self.host, tls_port, ssl_context=ssl_ctx, reuse_address=True)
+        await site.start()
+        log.info("ReadyFor WSS server listening on wss://%s:%d/ (fp=%s)", self.host, tls_port, fp[:16])
 
     async def run_forever(self) -> None:
         self.mdns.start()
         await self.start_http_ws_server()
+        await self.start_readyfor_tls_server()
         try:
             await asyncio.gather(
                 self.poll_adb_loop(),
                 self.clipboard.run(),
-                self.start_readyfor_tls_server(),
             )
         finally:
             self.clipboard.stop()
