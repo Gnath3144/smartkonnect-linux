@@ -397,6 +397,55 @@ class _LocalFrontendServer:
                 await self._send_vue(ws, 55, _build_qr_payload())
             elif cmd == 51:  # CMD_WEBVIEW_CONNECT
                 _dispatch_feature(data.get("serviceId"), cmd, data)
+            elif cmd == 999:  # CMD_WEBVIEW_TRY_CONNECT (Refresh / Connect button)
+                req_dev_id = data.get("deviceId") or data.get("realDeviceId") or ""
+                views, length, pair_length = _build_device_views()
+                if req_dev_id and req_dev_id in views:
+                    channel = views[req_dev_id].get("connectChannel", "Wi-Fi")
+                    if views[req_dev_id].get("onlineState") == 1:
+                        await self._send_vue(
+                            ws,
+                            3,  # CMD_VUE_CONNECT_CHANNEL
+                            {
+                                "deviceId": req_dev_id,
+                                "realDeviceId": req_dev_id,
+                                "serviceId": 8,
+                                "connectChannel": channel,
+                            },
+                        )
+                    await self._send_vue(
+                        ws,
+                        42,  # CMD_VUE_SYNC_DEVICE_STATUS
+                        {
+                            "deviceId": req_dev_id,
+                            "deviceStatus": {
+                                "onlineState": views[req_dev_id].get("onlineState", 0),
+                                "battery": views[req_dev_id].get("battery", 100),
+                                "charging": views[req_dev_id].get("charging", False),
+                                "connectChannel": channel,
+                            },
+                        },
+                    )
+                await self._send_vue(
+                    ws,
+                    41,  # CMD_VUE_SYNC_ALL_DEVICE_STATUS
+                    {
+                        "deviceStatusMap": {
+                            k: {
+                                "onlineState": v.get("onlineState", 0),
+                                "battery": v.get("battery", 100),
+                                "charging": v.get("charging", False),
+                            }
+                            for k, v in views.items()
+                        },
+                        "deviceCapsMap": {k: v.get("caps", DEFAULT_CAPS) for k, v in views.items()},
+                    },
+                )
+                await self._send_vue(
+                    ws,
+                    1,  # CMD_VUE_DEVICE_VIEW_UPDATE
+                    {"deviceViews": views, "length": length, "pairLength": pair_length},
+                )
             elif cmd == 59 and data.get("url"):  # CMD_WEBVIEW_OPEN_URL
                 subprocess.Popen(["xdg-open", str(data["url"])])
             elif cmd in (69, 77):  # AppStream / Sync Screen
