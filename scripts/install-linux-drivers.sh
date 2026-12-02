@@ -49,8 +49,9 @@ modprobe snd-aloop || true
 
 echo "==> [4/6] Configuring udev rules for /dev/uinput & Android USB (ADB)..."
 cat <<'EOF' > /etc/udev/rules.d/99-smartkonnect-linux.rules
-# Allow input group to inject Cross Control events via uinput
+# Allow input group to inject Cross Control events via uinput and uhid
 KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
+KERNEL=="uhid", MODE="0660", GROUP="input", OPTIONS+="static_node=uhid"
 # Allow video group to write to SmartKonnect Virtual Camera
 KERNEL=="video10", MODE="0660", GROUP="video"
 # Motorola (22b8) and Lenovo (17ef) Android USB debugging permissions
