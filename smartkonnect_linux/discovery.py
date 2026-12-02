@@ -117,15 +117,78 @@ def discover_usb_devices() -> List[DeviceInfo]:
     return devices
 
 
-def discover_all_devices() -> List[DeviceInfo]:
-    """Merge ADB-discovered and non-ADB USB-discovered devices, deduplicating by serial."""
-    merged: List[DeviceInfo] = []
-    seen_serials: set[str] = set()
-    for dev in discover_adb_devices() + discover_usb_devices():
-        key = dev.adb_serial or dev.device_id
-        if key in seen_serials:
+def discover_mdns_devices(timeout_sec: int = 2) -> List[DeviceInfo]:
+    """Discover Motorola/Lenovo devices advertising _readyformdns._tcp over Wi-Fi."""
+    try:
+        proc = subprocess.run(
+            ["avahi-browse", "-r", "-t", "-p", "_readyformdns._tcp"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec + 2,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+
+    devices: List[DeviceInfo] = []
+    seen_names: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if not line.startswith("=;"):
             continue
-        seen_serials.add(key)
+        parts = line.split(";")
+        if len(parts) < 10:
+            continue
+        proto, ip_addr, port_str, txt_raw = parts[2], parts[7], parts[8], parts[9]
+        if proto != "IPv4" or ip_addr.startswith("127."):
+            continue
+
+        txt: dict[str, str] = {}
+        for token in txt_raw.split('" "'):
+            token = token.strip().strip('"')
+            if "=" in token:
+                k, v = token.split("=", 1)
+                txt[k] = v
+
+        # Skip local PC advertisements (type=4, os=6)
+        if txt.get("type") == "4" or txt.get("os") == "6":
+            continue
+
+        dev_name = txt.get("deviceName") or parts[3]
+        if not dev_name or dev_name in seen_names:
+            continue
+        seen_names.add(dev_name)
+
+        is_tablet = txt.get("type") == "2" or "tab" in dev_name.lower()
+        dtype = DeviceType.TABLET_LENOVO if is_tablet else DeviceType.PHONE_MOTOROLA
+        default_edge = EdgePosition.RIGHT if is_tablet else EdgePosition.LEFT
+        try:
+            port = int(port_str)
+        except ValueError:
+            port = 8765
+
+        devices.append(
+            DeviceInfo(
+                device_id=txt.get("deviceId") or f"mdns-{dev_name}",
+                name=dev_name,
+                device_type=dtype,
+                ip_address=ip_addr,
+                port=port,
+                edge=default_edge,
+                connected=True,
+            )
+        )
+    return devices
+
+
+def discover_all_devices() -> List[DeviceInfo]:
+    """Merge ADB, non-ADB USB, and Wi-Fi mDNS devices, deduplicating by serial/name."""
+    merged: List[DeviceInfo] = []
+    seen_keys: set[str] = set()
+    for dev in discover_adb_devices() + discover_usb_devices() + discover_mdns_devices():
+        key = dev.adb_serial or dev.name or dev.device_id
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
         merged.append(dev)
     return merged
 

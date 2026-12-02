@@ -89,19 +89,29 @@ def _get_lan_ip() -> str:
 def _load_saved_account() -> Optional[dict[str, str]]:
     if ACCOUNT_FILE.is_file():
         try:
-            return json.loads(ACCOUNT_FILE.read_text(encoding="utf-8"))
+            acc = json.loads(ACCOUNT_FILE.read_text(encoding="utf-8"))
+            username = acc.get("Username") or getpass.getuser()
+            acc.setdefault("Nickname", username)
+            acc.setdefault("firstname", username)
+            acc.setdefault("lastname", "")
+            acc.setdefault("avatar", acc.pop("Avatar", ""))
+            return acc
         except Exception:
             pass
     return None
 
 
-def _save_account(username: str) -> dict[str, str]:
+def _save_account(username: str, firstname: str = "", lastname: str = "") -> dict[str, str]:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    display_name = f"{firstname} {lastname}".strip() or username
     acc = {
         "Username": username,
+        "Nickname": display_name,
+        "firstname": firstname or username,
+        "lastname": lastname,
         "UserId": f"linux-{username}",
         "Email": f"{username}@lenovo.local",
-        "Avatar": "",
+        "avatar": "",
     }
     ACCOUNT_FILE.write_text(json.dumps(acc, indent=2), encoding="utf-8")
     return acc
@@ -149,32 +159,38 @@ def _load_paired_devices_cache() -> dict[str, dict[str, Any]]:
 
 
 def _build_device_views() -> tuple[dict[str, Any], int, int]:
-    usb_devices = discover_all_devices()
-    usb_by_serial = {(d.adb_serial or d.device_id): d for d in usb_devices}
+    discovered = discover_all_devices()
+    by_serial = {d.adb_serial: d for d in discovered if d.adb_serial}
+    by_name = {d.name.lower(): d for d in discovered if d.name}
     paired_cache = _load_paired_devices_cache()
 
     views: dict[str, Any] = {}
-    matched_serials: set[str] = set()
+    matched_ids: set[str] = set()
 
     for dev_id, cached in paired_cache.items():
         sn = cached.get("sn", "")
-        is_online = sn in usb_by_serial
-        if sn:
-            matched_serials.add(sn)
+        cname = cached.get("deviceName", "").lower()
+        match = by_serial.get(sn) or by_name.get(cname)
+        is_online = match is not None
+        if match:
+            matched_ids.add(match.device_id)
+        channel = "USB" if (match and match.adb_serial) else ("Wi-Fi" if match else "Wi-Fi")
         views[dev_id] = {
             **cached,
             "onlineState": 1 if is_online else 0,
-            "connectChannel": "USB" if is_online else "Wi-Fi",
+            "connectChannel": channel,
+            "ip": match.ip_address if match else "",
             "battery": 100,
             "charging": is_online,
             "sku2": "",
         }
 
-    for d in usb_devices:
-        serial = d.adb_serial or d.device_id
-        if serial in matched_serials:
+    for d in discovered:
+        if d.device_id in matched_ids:
             continue
+        serial = d.adb_serial or d.device_id
         is_tablet = "tablet" in d.device_type.value
+        channel = "USB" if d.adb_serial else "Wi-Fi"
         views[d.device_id] = {
             "deviceId": d.device_id,
             "realDeviceId": d.device_id,
@@ -185,11 +201,12 @@ def _build_device_views() -> tuple[dict[str, Any], int, int]:
             "os": 1,
             "scType": 3,
             "sn": serial,
+            "ip": d.ip_address,
             "cap": 7351,
             "caps": DEFAULT_CAPS,
             "isPaired": True,
             "onlineState": 1,
-            "connectChannel": "USB",
+            "connectChannel": channel,
             "battery": 100,
             "charging": True,
             "sku": "",
@@ -509,7 +526,11 @@ def main() -> None:
                 req = urllib.request.Request(
                     LENOVO_TOKEN_URL,
                     data=body,
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Accept": "application/json",
+                        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+                    },
                 )
                 with urllib.request.urlopen(req, timeout=8.0) as resp:
                     token_data = json.loads(resp.read().decode("utf-8"))
