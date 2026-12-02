@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartkonnect-linux"
+version = "1.0.0"
+description = "Lenovo Smart Connect for Linux and Motorola devices — completely free for Linux devices. Try this GitHub repo and thank me later!"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "aiohttp>=3.9",
+    "websockets>=12.0",
+    "zeroconf>=0.131",
+]
+
+[project.scripts]
+smartkonnect-daemon = "smartkonnect_linux.daemon:main"
+smartkonnect-ui = "smartkonnect_linux.ui:main"
+smartkonnect-cli = "smartkonnect_linux.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["smartkonnect_linux*"]

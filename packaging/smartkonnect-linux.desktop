@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SmartKonnect for Linux
+Comment=Multi-device Cross Control, Webcam, Clipboard & File Share for Pop!_OS
+Exec=smartkonnect-ui
+Icon=phone-symbolic
+Terminal=false
+Categories=Utility;System;Network;
+StartupNotify=true
